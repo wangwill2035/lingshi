@@ -49,10 +49,10 @@ for t in ID_T + NAME_T:
     if t in NAME_T:
         src["snap"][t] = [dict(r) for r in rows]
 s = sq("SELECT COALESCE(SUM(qty),0) q,COALESCE(SUM(amount),0) a FROM sale_detail WHERE biz_date=?", (today,))[0]
-src["today_sale"] = {"qty": float(s["qty"]), "amount": float(s["a"])}
+src["today_sale"] = {"qty": float(s["q"]), "amount": float(s["a"])}
 c = sq("SELECT COUNT(*) n,COALESCE(SUM(amount),0) a FROM cash_log WHERE biz_date=?", (today,))[0]
 src["today_cash"] = {"n": c["n"], "amount": float(c["a"])}
-src["recent"] = [{"biz_date": r["biz_date"], "n": r["n"], "qty": float(r["qty"]), "amount": float(r["a"])}
+src["recent"] = [{"biz_date": r["biz_date"], "n": r["n"], "qty": float(r["q"]), "amount": float(r["a"])}
                  for r in sq("SELECT biz_date,COUNT(*) n,COALESCE(SUM(qty),0) q,COALESCE(SUM(amount),0) a FROM sale_detail GROUP BY biz_date ORDER BY biz_date DESC LIMIT 8")]
 con.close()
 
@@ -76,10 +76,10 @@ for t in ID_T + NAME_T:
     if t in NAME_T:
         dst["snap"][t] = mrows(f"SELECT * FROM {t} ORDER BY name;")
 r = mrows("SELECT COALESCE(SUM(qty),0) q,COALESCE(SUM(amount),0) a FROM sale_detail WHERE biz_date='%s';" % today)[0]
-dst["today_sale"] = {"qty": float(r["qty"]), "amount": float(r["a"])}
+dst["today_sale"] = {"qty": float(r["q"]), "amount": float(r["a"])}
 r = mrows("SELECT COUNT(*) n,COALESCE(SUM(amount),0) a FROM cash_log WHERE biz_date='%s';" % today)[0]
 dst["today_cash"] = {"n": int(r["n"]), "amount": float(r["a"])}
-dst["recent"] = [{"biz_date": x["biz_date"], "n": int(x["n"]), "qty": float(x["qty"]), "amount": float(x["a"])}
+dst["recent"] = [{"biz_date": x["biz_date"], "n": int(x["n"]), "qty": float(x["q"]), "amount": float(x["a"])}
                  for x in mrows("SELECT biz_date,COUNT(*) n,COALESCE(SUM(qty),0) q,COALESCE(SUM(amount),0) a FROM sale_detail GROUP BY biz_date ORDER BY biz_date DESC LIMIT 8;")]
 cli.close()
 
