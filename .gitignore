@@ -6,6 +6,10 @@
 *.bak
 *.bak-*
 *.zip
+*.sql
+backups/
+_archive/
+*.log
 
 # 编译与打包产物
 *.exe
