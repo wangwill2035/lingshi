@@ -46,9 +46,10 @@ th { background: #f8f9fa; font-weight: 600; }
 <h1 style="display:flex;justify-content:space-between;align-items:center;">
   <span>灵饰经营工作台</span>
   <span style="display:flex;gap:8px;">
+    <button onclick="openEntryModal()">手工录单</button>
     <button onclick="openPriceModal()">价格管理</button>
     <button onclick="openReportModal()">日报/周报</button>
-    <button onclick="refresh()">手动刷新</button>
+    <button onclick="openHistoryModal()">销售历史</button>
   </span>
 </h1>
 
@@ -104,6 +105,14 @@ th { background: #f8f9fa; font-weight: 600; }
   </div>
 </div>
 
+<!-- 手工录单弹窗 -->
+<div class="modal-mask" id="entryModal">
+  <div class="modal" style="width:660px">
+    <h2>手工录单 <button class="gray" onclick="closeEntryModal()">关闭</button></h2>
+    <div id="entryBody"></div>
+  </div>
+</div>
+
 <!-- 通用弹窗 -->
 <div class="modal-mask" id="priceModal">
   <div class="modal" id="priceModalBody" style="position:relative;">
@@ -128,6 +137,34 @@ let editing = false;
 let lastData = null;
 let lastDaily = null;
 let lastWeekly = null;
+
+// 统一请求封装：8 秒超时；非 2xx、断连、超时统一抛出可读错误，避免页面无声挂起
+const REQUEST_TIMEOUT = 8000;
+async function apiFetch(url, options) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT);
+  try {
+    const resp = await fetch(url, Object.assign({ signal: ctrl.signal }, options));
+    let body = null;
+    const ct = resp.headers.get("content-type") || "";
+    body = ct.includes("application/json") ? await resp.json() : await resp.text();
+    if (!resp.ok) {
+      const msg = (body && (body.err || body.error)) || ("HTTP " + resp.status);
+      throw new Error(msg);
+    }
+    return body;
+  } catch (e) {
+    if (e && e.name === "AbortError") {
+      throw new Error("请求超时（" + REQUEST_TIMEOUT / 1000 + " 秒无响应），后端可能卡住，请刷新后重试");
+    }
+    if (e instanceof TypeError) {
+      throw new Error("无法连接后端服务（" + url + "），请确认工作台服务已启动后刷新");
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 function showMatrixModal(type) {
   if (!lastData) return;
   const title = document.getElementById("matrixTitle");
@@ -204,11 +241,35 @@ function renderSaleMatrixHtml(saleMap) {
   html += `</tbody></table>`;
   return html;
 }
+async function openHistoryModal() {
+  const title = document.getElementById("matrixTitle");
+  const content = document.getElementById("matrixContent");
+  title.innerHTML = "销售历史 <button class='gray' onclick='document.getElementById(\"matrixModal\").style.display=\"none\"'>关闭</button>";
+  try {
+    const h = await apiFetch("/api/report/history");
+    const days = h.days || [];
+    if (!days.length) {
+      content.innerHTML = '<div style="text-align:center;color:#95a5a6;padding:20px">暂无历史销售记录</div>';
+    } else {
+      let html = "";
+      days.forEach(d => {
+        const mmdd = d.date.slice(5);
+        html += `<div style="margin-bottom:18px;">
+          <div style="font-size:13px;font-weight:bold;margin-bottom:6px;">${mmdd} 销售：${d.qty}件 / ${Math.round(d.amt)}万</div>
+          ${renderSaleMatrixHtml(d.matrix || {})}
+        </div>`;
+      });
+      content.innerHTML = html;
+    }
+  } catch(e) {
+    content.innerHTML = '<div style="text-align:center;color:#c62828;padding:20px;">❌ 加载历史失败: ' + (e && e.message ? e.message : e) + '</div>';
+  }
+  document.getElementById("matrixModal").style.display = "flex";
+}
 
 async function refresh() {
   try {
-    const r = await fetch("/data");
-    const d = await r.json();
+    const d = await apiFetch("/data");
     lastData = d;
     // 回款日期跟随当前业务日，避免页面跨天挂着残留前一天日期
     const cashDateEl = document.getElementById("cashDate");
@@ -268,14 +329,14 @@ async function refresh() {
     if (!logHtml) logHtml = '<div style="color:#95a5a6;text-align:center;padding:20px;">今日暂无扫码记录</div>';
     logBox.innerHTML = logHtml;
     document.getElementById("qrInput").focus();
-  } catch(e) { console.error(e); }
+  } catch(e) { console.error(e); alert("❌ 刷新数据失败: " + (e && e.message ? e.message : e)); }
 }
 
 // 旧表格渲染函数已废弃，矩阵全部在弹窗中渲染
 
 async function openReportModal() {
   // 拉日报和周报数据
-  const [dr, wr] = await Promise.all([fetch("/api/report/daily").then(r=>r.json()), fetch("/api/report/weekly").then(r=>r.json())]);
+  const [dr, wr] = await Promise.all([apiFetch("/api/report/daily"), apiFetch("/api/report/weekly")]);
   lastDaily = dr; lastWeekly = wr;
   let html = `<h3>当日日报（${dr.date}） <button onclick="exportDailyCSV()" style="margin-left:10px;padding:4px 10px;font-size:12px;cursor:pointer;">导出日报CSV</button></h3>
   <p>销售：${dr.sale_qty}件 / ${dr.sale_amt.toFixed(0)}万<br>
@@ -342,6 +403,129 @@ function closeAllModal() {
 }
 function closeReportModal() {
   closeAllModal();
+}
+
+// ===== 手工录单：前端按 43 位契约拼码，复用现有「待处理→确认入账」链路 =====
+let entryOp = "I";
+let entrySlots = {};
+const ENTRY_OPS = [
+  {op:"I", name:"入库"},
+  {op:"O", name:"上架"},
+  {op:"C", name:"中途盘点"},
+  {op:"E", name:"日结盘点"},
+];
+
+async function openEntryModal() {
+  if (!categories || !categories.length) {
+    try { await refresh(); } catch(e) {}
+  }
+  entryOp = "I";
+  entrySlots = {};
+  renderEntryForm();
+  document.getElementById("entryModal").style.display = "flex";
+}
+function closeEntryModal() {
+  document.getElementById("entryModal").style.display = "none";
+}
+function entryCatMap() {
+  const m = {};
+  (categories||[]).forEach(c => { m[c.level+"-"+c.part] = c; });
+  return m;
+}
+// 注：后端 category.level 为数字（60/80/100/120），映射 key 一律用数字等级，勿拼“级”字
+function entryTotal() {
+  return (categories||[]).reduce((s,c)=>{
+    const v = parseInt(String(entrySlots[c.name]||"").replace(/\D/g,""))||0;
+    return s + (isNaN(v)?0:v);
+  },0);
+}
+function renderEntryForm() {
+  const body = document.getElementById("entryBody");
+  const levels = [60,80,100,120];
+  const parts = ["戒指","耳饰","手镯","佩饰"];
+  const cmap = entryCatMap();
+  const opBtns = ENTRY_OPS.map(o =>
+    `<button class="${o.op===entryOp?'':'gray'}" style="margin-right:6px" onclick="setEntryOp('${o.op}')">${o.name}</button>`
+  ).join("");
+  let html = `<div style="margin-bottom:10px;">${opBtns}</div>`;
+  html += `<table style="width:100%;border-collapse:collapse;font-size:13px;"><thead><tr style="background:#f8f9fa;"><th style="padding:6px;"></th>`;
+  parts.forEach(p=>html+=`<th style="padding:6px;">${p}</th>`);
+  html += `</tr></thead><tbody>`;
+  levels.forEach(lv=>{
+    html += `<tr><td style="padding:6px;font-weight:bold;">${lv}级</td>`;
+    parts.forEach(pt=>{
+      const cat = cmap[lv+"-"+pt];
+      if(!cat){ html += `<td style="padding:6px;text-align:center;">-</td>`; return; }
+      const val = entrySlots[cat.name]||"";
+      html += `<td style="padding:6px;text-align:center;">
+        <div style="font-size:11px;color:#7f8c8d;margin-bottom:2px;">${cat.name}</div>
+        <input data-name="${cat.name}" value="${val}" maxlength="2" style="width:64px;text-align:center;margin:0;padding:4px;" oninput="onEntryInput(this)">
+      </td>`;
+    });
+    html += `</tr>`;
+  });
+  html += `</tbody></table>`;
+  const total = entryTotal();
+  const opName = (ENTRY_OPS.find(o=>o.op===entryOp)||{}).name||"";
+  html += `<div style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;">
+    <div style="font-size:13px;">${opName}合计：<b id="entryTotal">${total}</b> 件</div>
+    <div style="display:flex;gap:8px;">
+      <button class="gray" onclick="resetEntrySlots()">重置</button>
+      <button id="entrySubmitBtn" onclick="submitEntry()" ${total===0?'disabled style="opacity:0.5;cursor:not-allowed;"':''}>加入待处理</button>
+    </div>
+  </div>
+  <div id="entryMsg" class="msg" style="margin-top:8px;"></div>`;
+  body.innerHTML = html;
+}
+function setEntryOp(op) {
+  entryOp = op;
+  renderEntryForm();
+}
+function onEntryInput(el) {
+  let v = el.value.replace(/\D/g,"").slice(0,2);
+  const n = parseInt(v||"0");
+  if (n>99) { v="99"; el.value="99"; }
+  entrySlots[el.dataset.name] = v;
+  const total = entryTotal();
+  document.getElementById("entryTotal").innerText = total;
+  const btn = document.getElementById("entrySubmitBtn");
+  if (total===0) { btn.disabled=true; btn.style.opacity="0.5"; btn.style.cursor="not-allowed"; }
+  else { btn.disabled=false; btn.style.opacity="1"; btn.style.cursor="pointer"; }
+}
+function resetEntrySlots() {
+  entrySlots = {};
+  renderEntryForm();
+}
+function buildEntryCode() {
+  const now = new Date();
+  const pad = n => String(n).padStart(2,"0");
+  const ts = pad(now.getMonth()+1)+pad(now.getDate())+pad(now.getHours())+pad(now.getMinutes())+pad(now.getSeconds());
+  let qty="";
+  (categories||[]).forEach(c=>{
+    let v = String(entrySlots[c.name]||"").replace(/\D/g,"").slice(0,2);
+    if (v==="") v="00"; else if (v.length===1) v="0"+v;
+    qty+=v;
+  });
+  return ts + entryOp + qty;
+}
+async function submitEntry() {
+  const total = entryTotal();
+  const msg = document.getElementById("entryMsg");
+  if (total===0) { msg.className="msg err"; msg.innerText="16 格全零，无效单据"; return; }
+  const text = buildEntryCode();
+  try {
+    const d = await apiFetch("/api/scan/preview", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({text})});
+    if (d.ok) {
+      alert("✅ 已加入待处理队列，请在下方流水里确认入账");
+      closeEntryModal();
+      await refresh();
+      document.getElementById("qrInput").focus();
+    } else {
+      msg.className="msg err"; msg.innerText="❌ "+(d.err||d.error||JSON.stringify(d));
+    }
+  } catch(e) {
+    msg.className="msg err"; msg.innerText="❌ "+e;
+  }
 }
 
 function openPriceModal() {
@@ -428,8 +612,7 @@ async function saveEdit() {
   priceInputs.forEach(i => newPrices[i.dataset.price] = parseFloat(i.value));
   costInputs.forEach(i => newCosts[i.dataset.cost] = parseFloat(i.value));
   try {
-    const r = await fetch("/api/prices", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({prices:newPrices, costs:newCosts})});
-    const d = await r.json();
+    const d = await apiFetch("/api/prices", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({prices:newPrices, costs:newCosts})});
     alert(d.msg);
     editing = false;
     currentPrices = d.prices;
@@ -446,15 +629,14 @@ function renderPending() {
 async function delPending(pending_id) {
   if (!confirm("确定撤销这张待处理单据？")) return;
   try {
-    await fetch("/api/pending/delete", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({pending_id})});
+    await apiFetch("/api/pending/delete", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({pending_id})});
     await refresh();
   } catch(e) { alert("❌ " + e); }
 }
 async function rollbackScan(scan_id) {
   let p;
   try {
-    const r = await fetch("/api/rollback/preview", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({scan_id})});
-    const d = await r.json();
+    const d = await apiFetch("/api/rollback/preview", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({scan_id})});
     if (!d.ok) { alert("❌ " + (d.err || JSON.stringify(d))); return; }
     p = d;
   } catch(e) { alert("❌ " + e); return; }
@@ -468,8 +650,7 @@ async function rollbackScan(scan_id) {
   msg += "\n\n确认撤销？系统会先自动备份数据库。";
   if (!confirm(msg)) return;
   try {
-    const r = await fetch("/api/rollback", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({scan_id})});
-    const d = await r.json();
+    const d = await apiFetch("/api/rollback", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({scan_id})});
     if (d.ok) {
       alert("✅ " + d.msg + (d.backup ? "\n备份：" + d.backup : ""));
       await refresh();
@@ -482,8 +663,7 @@ async function rollbackScan(scan_id) {
 async function commitPending(pending_id) {
   if (!confirm("确认入账这张单据？")) return;
   try {
-    const r = await fetch("/api/scan/commit", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({pending_id})});
-    const d = await r.json();
+    const d = await apiFetch("/api/scan/commit", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({pending_id})});
     if (d.ok) {
       await refresh();
     } else {
@@ -498,8 +678,7 @@ document.getElementById("qrInput").addEventListener("keydown", async (e) => {
   if (!text) return;
   const msg = document.getElementById("qrMsg");
   try {
-    const r = await fetch("/api/scan/preview", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({text})});
-    const d = await r.json();
+    const d = await apiFetch("/api/scan/preview", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({text})});
     if (d.ok) {
       pendingList.push({preview: d.preview});
       e.target.value = "";
@@ -531,8 +710,7 @@ async function doCash() {
   }
   const msg = document.getElementById("cashMsg");
   try {
-    const r = await fetch("/api/cash", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({amount, biz_date: bizDate})});
-    const d = await r.json();
+    const d = await apiFetch("/api/cash", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({amount, biz_date: bizDate})});
     alert("✅ " + d.msg + "\n" + bizDate + "累计回款：" + d.summary.cash_wan + "万");
     document.getElementById("cashInput").value = "";
     msg.className = "msg ok";

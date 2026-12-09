@@ -1,4 +1,4 @@
-import http.server, json, os, subprocess, datetime, sqlite3, sys, shutil
+import http.server, json, os, subprocess, datetime, sqlite3, sys, shutil, traceback
 
 PORT = 8000
 # 打包后 onefile 解压到临时目录，数据库/前端必须定位到 exe 所在的真实目录
@@ -8,6 +8,7 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(APP_DIR, "mhxy.db")
 HTML_PATH = os.path.join(APP_DIR, "工作台.html")
+LOG_PATH = os.path.join(APP_DIR, "server-error.log")
 
 # ===== 内置扫码解析（原 parse_qr.py 契约，43 字符，勿改）=====
 # 品类主表种子：idx 即二维码 32 位数量段的槽位顺序，属扫码契约，不可重排
@@ -115,9 +116,21 @@ DEFAULT_COSTS = {
 }
 
 def db():
-    conn = sqlite3.connect(DB_PATH)
+    # timeout=5.0：抢不到库锁时最多等待 5 秒再报 locked；busy_timeout 显式兜底
+    conn = sqlite3.connect(DB_PATH, timeout=5.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
     return conn
+
+def _log_err(context, exc):
+    """把未捕获异常落到本地日志，便于下次卡住/报错时回溯具体堆栈。"""
+    try:
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write("\n[%s] %s\n" % (ts, context))
+            f.write(traceback.format_exc())
+    except Exception:
+        pass
 
 def _backup_db():
     ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -234,7 +247,12 @@ def get_categories():
 def get_prices():
     c = db()
     cur = c.cursor()
-    cur.execute("SELECT name, price_wan FROM price_history ph1 WHERE effective_date = (SELECT MAX(effective_date) FROM price_history ph2 WHERE ph2.name=ph1.name)")
+    # 每个品类取最新生效记录：生效日期最新优先，同生效日内以最大 id（最后写入）为准
+    cur.execute(
+        "SELECT ph.name, ph.price_wan FROM price_history ph WHERE ph.id = ("
+        "SELECT p2.id FROM price_history p2 WHERE p2.name = ph.name "
+        "ORDER BY p2.effective_date DESC, p2.id DESC LIMIT 1)"
+    )
     prices = {row["name"]: row["price_wan"] for row in cur.fetchall()}
     c.close()
     return prices
@@ -242,7 +260,12 @@ def get_prices():
 def get_costs():
     c = db()
     cur = c.cursor()
-    cur.execute("SELECT name, cost_wan FROM cost_history ch1 WHERE effective_date = (SELECT MAX(effective_date) FROM cost_history ch2 WHERE ch2.name=ch1.name)")
+    # 每个品类取最新生效记录：生效日期最新优先，同生效日内以最大 id（最后写入）为准
+    cur.execute(
+        "SELECT ch.name, ch.cost_wan FROM cost_history ch WHERE ch.id = ("
+        "SELECT c2.id FROM cost_history c2 WHERE c2.name = ch.name "
+        "ORDER BY c2.effective_date DESC, c2.id DESC LIMIT 1)"
+    )
     costs = {row["name"]: row["cost_wan"] for row in cur.fetchall()}
     c.close()
     return costs
@@ -311,6 +334,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        try:
+            self._handle_get()
+        except Exception as e:
+            _log_err("GET " + self.path, e)
+            try:
+                self.send_json(500, {"err": "服务器内部错误，详见 server-error.log"})
+            except Exception:
+                pass
+
+    def _handle_get(self):
         if self.path == "/" or self.path == "/index.html":
             html_path = HTML_PATH
             with open(html_path, "r", encoding="utf-8") as f:
@@ -423,10 +456,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
             total_profit = ta - total_cost
             pr = (total_profit/ta*100) if ta>0 else 0
             self.send_json(200, {"start": start, "days": days, "total_qty": tq, "total_amt": ta, "total_cash": tc, "total_unpaid": ta-tc, "total_cost":total_cost, "total_profit":total_profit, "profit_rate":pr})
+        elif self.path == "/api/report/history":
+            # 销售历史：早于当前业务日的最近 N 个有销售记录的营业日，分品类销售矩阵（只读）
+            now = datetime.datetime.now()
+            biz = biz_date(now)
+            days_limit = 7
+            c = db(); cur = c.cursor()
+            cur.execute("""SELECT biz_date, COALESCE(SUM(qty),0) qty, COALESCE(SUM(amount),0) amt
+                           FROM sale_detail WHERE biz_date < ? GROUP BY biz_date
+                           ORDER BY biz_date DESC LIMIT ?""", (biz, days_limit))
+            day_rows = cur.fetchall()
+            day_map = {r["biz_date"]: {"date": r["biz_date"], "qty": r["qty"], "amt": r["amt"], "matrix": {}} for r in day_rows}
+            if day_map:
+                dates = list(day_map.keys())
+                qmarks = ",".join("?" * len(dates))
+                cur.execute("""SELECT biz_date, name, SUM(qty) qty, SUM(amount) amt
+                               FROM sale_detail WHERE biz_date IN (%s) GROUP BY biz_date, name""" % qmarks, dates)
+                for r in cur.fetchall():
+                    day_map[r["biz_date"]]["matrix"][r["name"]] = {"qty": r["qty"], "amt": r["amt"]}
+            c.close()
+            self.send_json(200, {"days": list(day_map.values())})
         else:
             self.send_json(404, {"err": "not found"})
 
     def do_POST(self):
+        try:
+            self._handle_post()
+        except Exception as e:
+            _log_err("POST " + self.path, e)
+            try:
+                self.send_json(500, {"err": "服务器内部错误，详见 server-error.log"})
+            except Exception:
+                pass
+
+    def _handle_post(self):
         length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(length).decode("utf-8")
         try:
@@ -483,106 +546,112 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # 根据pending_id从数据库取记录，确认后入账，成功后删除待处理记录
             pending_id = data.get("pending_id", 0)
             c = db()
-            cur = c.cursor()
-            cur.execute("SELECT * FROM pending_scan WHERE id=?", (pending_id,))
-            row = cur.fetchone()
-            if not row:
-                self.send_json(404, {"err": "待处理记录不存在"}); return
-            res = json.loads(row["preview_json"])
-            text = row["raw_text"]
-            op = res["op"]
-            dt = datetime.datetime.strptime(res["date"] + " " + res["time"], "%Y-%m-%d %H:%M:%S")
-            bdate = biz_date(dt)
-            occ = dt.strftime("%Y-%m-%d %H:%M")
-            rows = res.get("items", [])
-            prices = get_prices()
-            costs = get_costs()
-            cur.execute("INSERT INTO scan_log(biz_date,occ_time,op,raw_text,detail,total_qty,signature) VALUES(?,?,?,?,?,?,?)",
-                        (bdate, occ, op, text, res.get("detail",""), res.get("total", sum(r.get("qty",0) for r in rows)), res.get("signature","")))
-            scan_id = cur.lastrowid
-            detail_items = []
-            total_qty = 0
-            total_wan = 0
-            if op == "I":
-                for r in rows:
-                    if r["qty"] <= 0: continue
-                    cur.execute("SELECT qty FROM storage WHERE name=?", (r["name"],))
-                    before_qty = cur.fetchone()["qty"]
-                    cur.execute("INSERT INTO in_detail(occ_time,biz_date,name,part,level,qty) VALUES(?,?,?,?,?,?)",
-                                (occ, bdate, r["name"], r["part"], r["level"], r["qty"]))
-                    cur.execute("UPDATE storage SET qty=qty+? WHERE name=?", (r["qty"], r["name"]))
-                    after_qty = before_qty + r["qty"]
-                    detail_items.append({"name":r["name"], "part":r["part"], "level":r["level"], "qty":r["qty"], "before_qty":before_qty, "after_qty":after_qty})
-                    total_qty += r["qty"]
-                cur.execute("SELECT COALESCE(SUM(qty),0) FROM in_detail WHERE biz_date=?", (bdate,))
-                today_in_total = cur.fetchone()[0]
-                cur.execute("DELETE FROM pending_scan WHERE id=?", (pending_id,))
-                c.commit()
-                c.close()
-                self.send_json(200, {"ok": True, "scan_id": scan_id, "op": "I", "occ": occ, "items": detail_items, "total_qty": total_qty, "today_in_total": today_in_total})
-            elif op == "O":
-                bad = []
-                for r in rows:
-                    cur.execute("SELECT qty FROM storage WHERE name=?", (r["name"],))
-                    row = cur.fetchone()
-                    if not row or row["qty"] < r["qty"]:
-                        bad.append(r["name"])
-                if bad:
-                    self.send_json(400, {"err": "库存不足: " + ",".join(bad)}); return
-                for r in rows:
-                    if r["qty"] <= 0: continue
-                    cur.execute("SELECT qty FROM storage WHERE name=?", (r["name"],))
-                    before_qty = cur.fetchone()["qty"]
-                    unit_price = prices.get(r["name"], 0)
-                    amt = unit_price * r["qty"]
-                    cur.execute("INSERT INTO out_detail(occ_time,biz_date,name,part,level,qty) VALUES(?,?,?,?,?,?)",
-                                (occ, bdate, r["name"], r["part"], r["level"], r["qty"]))
-                    cur.execute("INSERT INTO in_detail(occ_time,biz_date,name,part,level,qty) VALUES(?,?,?,?,?,?)",
-                                (occ, bdate, r["name"], r["part"], r["level"], -r["qty"]))
-                    cur.execute("UPDATE storage SET qty=qty-? WHERE name=?", (r["qty"], r["name"]))
-                    cur.execute("UPDATE onsale SET qty=qty+? WHERE name=?", (r["qty"], r["name"]))
-                    after_qty = before_qty - r["qty"]
-                    detail_items.append({"name":r["name"], "part":r["part"], "level":r["level"], "qty":r["qty"], "unit_price":unit_price, "amount":amt, "before_qty":before_qty, "after_qty":after_qty})
-                    total_qty += r["qty"]
-                    total_wan += amt
-                cur.execute("DELETE FROM pending_scan WHERE id=?", (pending_id,))
-                c.commit()
-                c.close()
-                self.send_json(200, {"ok": True, "scan_id": scan_id, "op": "O", "occ": occ, "items": detail_items, "total_qty": total_qty, "total_wan": total_wan})
-            elif op in ("C", "E"):
-                sale_qty = 0
-                sale_wan = 0
-                for r in rows:
-                    cur.execute("SELECT qty FROM onsale WHERE name=?", (r["name"],))
-                    now_row = cur.fetchone()
-                    now_qty = now_row["qty"] if now_row else 0
-                    delta = now_qty - r["qty"]
-                    price = prices.get(r["name"], 0)
-                    cost = costs.get(r["name"], 0)
-                    profit_rate = (price - cost) / price if price > 0 else 0
-                    profit = price * delta * profit_rate if delta > 0 else 0
-                    if delta > 0:
-                        amt = price * delta
-                        cur.execute("INSERT INTO sale_detail(occ_time,biz_date,name,part,level,qty,unit_price,amount) VALUES(?,?,?,?,?,?,?,?)",
-                                    (occ, bdate, r["name"], r["part"], r["level"], delta, price, amt))
-                        sale_qty += delta
-                        sale_wan += amt
-                    cur.execute("UPDATE onsale SET qty=? WHERE name=?", (r["qty"], r["name"]))
-                    detail_items.append({"name":r["name"], "part":r["part"], "level":r["level"], "before_qty":now_qty, "actual_qty":r["qty"], "sold_qty":max(delta,0), "unit_price":price, "amount":price*delta if delta>0 else 0, "profit_rate":round(profit_rate*100,2), "profit":round(profit) if delta>0 else 0})
-                # 自动插入本轮销售汇总条
-                cur.execute("INSERT INTO scan_log(biz_date,occ_time,op,raw_text,detail,total_qty) VALUES(?,?,?,?,?,?)",
-                            (bdate, occ, op+"_SUMMARY", "-", f"本轮盘点销售：{sale_qty}件 / {sale_wan:.0f}万", sale_qty))
-                # E票日结额外插入当日总销售汇总
-                if op == "E":
-                    cur.execute("SELECT COALESCE(SUM(qty),0) qty, COALESCE(SUM(amount),0) amt FROM sale_detail WHERE biz_date=?", (bdate,))
-                    day_sum = cur.fetchone()
+            try:
+                cur = c.cursor()
+                cur.execute("SELECT * FROM pending_scan WHERE id=?", (pending_id,))
+                row = cur.fetchone()
+                if not row:
+                    c.close(); self.send_json(404, {"err": "待处理记录不存在"}); return
+                res = json.loads(row["preview_json"])
+                text = row["raw_text"]
+                op = res["op"]
+                dt = datetime.datetime.strptime(res["date"] + " " + res["time"], "%Y-%m-%d %H:%M:%S")
+                bdate = biz_date(dt)
+                occ = dt.strftime("%Y-%m-%d %H:%M")
+                rows = res.get("items", [])
+                prices = get_prices()
+                costs = get_costs()
+                cur.execute("INSERT INTO scan_log(biz_date,occ_time,op,raw_text,detail,total_qty,signature) VALUES(?,?,?,?,?,?,?)",
+                            (bdate, occ, op, text, res.get("detail",""), res.get("total", sum(r.get("qty",0) for r in rows)), res.get("signature","")))
+                scan_id = cur.lastrowid
+                detail_items = []
+                total_qty = 0
+                total_wan = 0
+                if op == "I":
+                    for r in rows:
+                        if r["qty"] <= 0: continue
+                        cur.execute("SELECT qty FROM storage WHERE name=?", (r["name"],))
+                        before_qty = cur.fetchone()["qty"]
+                        cur.execute("INSERT INTO in_detail(occ_time,biz_date,name,part,level,qty) VALUES(?,?,?,?,?,?)",
+                                    (occ, bdate, r["name"], r["part"], r["level"], r["qty"]))
+                        cur.execute("UPDATE storage SET qty=qty+? WHERE name=?", (r["qty"], r["name"]))
+                        after_qty = before_qty + r["qty"]
+                        detail_items.append({"name":r["name"], "part":r["part"], "level":r["level"], "qty":r["qty"], "before_qty":before_qty, "after_qty":after_qty})
+                        total_qty += r["qty"]
+                    cur.execute("SELECT COALESCE(SUM(qty),0) FROM in_detail WHERE biz_date=?", (bdate,))
+                    today_in_total = cur.fetchone()[0]
+                    cur.execute("DELETE FROM pending_scan WHERE id=?", (pending_id,))
+                    c.commit()
+                    c.close()
+                    self.send_json(200, {"ok": True, "scan_id": scan_id, "op": "I", "occ": occ, "items": detail_items, "total_qty": total_qty, "today_in_total": today_in_total})
+                elif op == "O":
+                    bad = []
+                    for r in rows:
+                        cur.execute("SELECT qty FROM storage WHERE name=?", (r["name"],))
+                        row = cur.fetchone()
+                        if not row or row["qty"] < r["qty"]:
+                            bad.append(r["name"])
+                    if bad:
+                        c.close(); self.send_json(400, {"err": "库存不足: " + ",".join(bad)}); return
+                    for r in rows:
+                        if r["qty"] <= 0: continue
+                        cur.execute("SELECT qty FROM storage WHERE name=?", (r["name"],))
+                        before_qty = cur.fetchone()["qty"]
+                        unit_price = prices.get(r["name"], 0)
+                        amt = unit_price * r["qty"]
+                        cur.execute("INSERT INTO out_detail(occ_time,biz_date,name,part,level,qty) VALUES(?,?,?,?,?,?)",
+                                    (occ, bdate, r["name"], r["part"], r["level"], r["qty"]))
+                        cur.execute("INSERT INTO in_detail(occ_time,biz_date,name,part,level,qty) VALUES(?,?,?,?,?,?)",
+                                    (occ, bdate, r["name"], r["part"], r["level"], -r["qty"]))
+                        cur.execute("UPDATE storage SET qty=qty-? WHERE name=?", (r["qty"], r["name"]))
+                        cur.execute("UPDATE onsale SET qty=qty+? WHERE name=?", (r["qty"], r["name"]))
+                        after_qty = before_qty - r["qty"]
+                        detail_items.append({"name":r["name"], "part":r["part"], "level":r["level"], "qty":r["qty"], "unit_price":unit_price, "amount":amt, "before_qty":before_qty, "after_qty":after_qty})
+                        total_qty += r["qty"]
+                        total_wan += amt
+                    cur.execute("DELETE FROM pending_scan WHERE id=?", (pending_id,))
+                    c.commit()
+                    c.close()
+                    self.send_json(200, {"ok": True, "scan_id": scan_id, "op": "O", "occ": occ, "items": detail_items, "total_qty": total_qty, "total_wan": total_wan})
+                elif op in ("C", "E"):
+                    sale_qty = 0
+                    sale_wan = 0
+                    for r in rows:
+                        cur.execute("SELECT qty FROM onsale WHERE name=?", (r["name"],))
+                        now_row = cur.fetchone()
+                        now_qty = now_row["qty"] if now_row else 0
+                        delta = now_qty - r["qty"]
+                        price = prices.get(r["name"], 0)
+                        cost = costs.get(r["name"], 0)
+                        profit_rate = (price - cost) / price if price > 0 else 0
+                        profit = price * delta * profit_rate if delta > 0 else 0
+                        if delta > 0:
+                            amt = price * delta
+                            cur.execute("INSERT INTO sale_detail(occ_time,biz_date,name,part,level,qty,unit_price,amount) VALUES(?,?,?,?,?,?,?,?)",
+                                        (occ, bdate, r["name"], r["part"], r["level"], delta, price, amt))
+                            sale_qty += delta
+                            sale_wan += amt
+                        cur.execute("UPDATE onsale SET qty=? WHERE name=?", (r["qty"], r["name"]))
+                        detail_items.append({"name":r["name"], "part":r["part"], "level":r["level"], "before_qty":now_qty, "actual_qty":r["qty"], "sold_qty":max(delta,0), "unit_price":price, "amount":price*delta if delta>0 else 0, "profit_rate":round(profit_rate*100,2), "profit":round(profit) if delta>0 else 0})
+                    # 自动插入本轮销售汇总条
                     cur.execute("INSERT INTO scan_log(biz_date,occ_time,op,raw_text,detail,total_qty) VALUES(?,?,?,?,?,?)",
-                                (bdate, occ, "E_DAY_SUMMARY", "-", f"当日总销售：{day_sum['qty']}件 / {day_sum['amt']:.0f}万", day_sum['qty']))
-                cur.execute("DELETE FROM pending_scan WHERE id=?", (pending_id,))
-                c.commit()
+                                (bdate, occ, op+"_SUMMARY", "-", f"本轮盘点销售：{sale_qty}件 / {sale_wan:.0f}万", sale_qty))
+                    # E票日结额外插入当日总销售汇总
+                    if op == "E":
+                        cur.execute("SELECT COALESCE(SUM(qty),0) qty, COALESCE(SUM(amount),0) amt FROM sale_detail WHERE biz_date=?", (bdate,))
+                        day_sum = cur.fetchone()
+                        cur.execute("INSERT INTO scan_log(biz_date,occ_time,op,raw_text,detail,total_qty) VALUES(?,?,?,?,?,?)",
+                                    (bdate, occ, "E_DAY_SUMMARY", "-", f"当日总销售：{day_sum['qty']}件 / {day_sum['amt']:.0f}万", day_sum['qty']))
+                    cur.execute("DELETE FROM pending_scan WHERE id=?", (pending_id,))
+                    c.commit()
+                    c.close()
+                    op_name = "C" if op == "C" else "E"
+                    self.send_json(200, {"ok": True, "scan_id": scan_id, "op": op_name, "occ": occ, "items": detail_items, "sale_qty": sale_qty, "sale_wan": sale_wan})
+            except Exception:
+                c.rollback()
+                raise
+            finally:
                 c.close()
-                op_name = "C" if op == "C" else "E"
-                self.send_json(200, {"ok": True, "scan_id": scan_id, "op": op_name, "occ": occ, "items": detail_items, "sale_qty": sale_qty, "sale_wan": sale_wan})
 
         elif self.path == "/api/pending/delete":
             # 删除待处理记录
